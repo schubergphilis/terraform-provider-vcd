@@ -236,4 +236,4 @@ After that, we can expand the configuration file and either update or delete the
 at this stage will show the difference between the minimal configuration file and the network pool's stored properties.
 
 [docs-import]:https://www.terraform.io/docs/import/
-[importing-resources]:https://registry.terraform.io/providers/vmware/vcd/3.10.0/docs/guides/importing_resources
+[importing-resources]:https://registry.terraform.io/providers/schubergphilis/vcd/latest/docs/guides/importing_resources
