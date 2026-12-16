@@ -93,6 +93,7 @@ var globalDataSourceMap = map[string]*schema.Resource{
 	"vcd_nsxt_alb_cloud":                datasourceVcdAlbCloud(),              // 3.4
 	"vcd_nsxt_alb_service_engine_group": datasourceVcdAlbServiceEngineGroup(), // 3.4
 	"vcd_nsxt_alb_settings":             datasourceVcdAlbSettings(),           // 3.5
+
 	"vcd_nsxt_alb_edgegateway_service_engine_group":    datasourceVcdAlbEdgeGatewayServiceEngineGroup(),        // 3.5
 	"vcd_library_certificate":                          datasourceLibraryCertificate(),                         // 3.5
 	"vcd_nsxt_alb_pool":                                datasourceVcdAlbPool(),                                 // 3.5
