@@ -9,7 +9,7 @@ if [[ ! -x "$gofmt" ]]; then
     echo "gofmt not found at $gofmt"
     exit 1
 fi
-gofmt_files=$($gofmt -s -l `find . -name '*.go' | grep -v vendor`)
+gofmt_files=$("$gofmt" -s -l $(find . -name '*.go' | grep -v vendor)) || { echo "gofmt failed"; exit 1; }
 if [[ -n ${gofmt_files} ]]; then
     echo 'gofmt needs running on the following files:'
     echo "${gofmt_files}"
