@@ -20,12 +20,19 @@ type fakeDfwRuleApi struct {
 	rules       []*types.DistributedFirewallRule
 	nextId      int
 	afterCreate func(api *fakeDfwRuleApi, attempt int)
-	createErr   error
-	deleteErr   error
+	// createErr is returned without writing the rule
+	createErr error
+	// readBackErr is returned after writing the rule, as when reading the rules back fails
+	readBackErr error
+	// noReadBack makes createRule return no rule list, as after a recovered panic
+	noReadBack bool
+	updateErr  error
+	deleteErr  error
 	// listErrs holds the result of successive listRules calls; once it is empty, listRules succeeds
 	listErrs []error
 
 	creates   int
+	updatedId []string
 	deletedId []string
 }
 
@@ -37,12 +44,12 @@ func (api *fakeDfwRuleApi) listRules() ([]*types.DistributedFirewallRule, error)
 			return nil, err
 		}
 	}
-	return slices.Clone(api.rules), nil
+	return api.clone(), nil
 }
 
-func (api *fakeDfwRuleApi) createRule(aboveRuleId string, rule *types.DistributedFirewallRule) error {
+func (api *fakeDfwRuleApi) createRule(aboveRuleId string, rule *types.DistributedFirewallRule) ([]*types.DistributedFirewallRule, error) {
 	if api.createErr != nil {
-		return api.createErr
+		return nil, api.createErr
 	}
 	api.creates++
 	api.nextId++
@@ -52,13 +59,33 @@ func (api *fakeDfwRuleApi) createRule(aboveRuleId string, rule *types.Distribute
 	if aboveRuleId != "" {
 		position = api.index(aboveRuleId)
 		if position == -1 {
-			return fmt.Errorf("specified above rule ID '%s' does not exist", aboveRuleId)
+			return nil, fmt.Errorf("specified above rule ID '%s' does not exist", aboveRuleId)
 		}
 	}
 	api.rules = slices.Insert(api.rules, position, &newRule)
 	if api.afterCreate != nil {
 		api.afterCreate(api, api.creates)
 	}
+	if api.readBackErr != nil {
+		return nil, api.readBackErr
+	}
+	if api.noReadBack {
+		return nil, nil
+	}
+	return api.clone(), nil
+}
+
+func (api *fakeDfwRuleApi) updateRule(rule *types.DistributedFirewallRule) error {
+	if api.updateErr != nil {
+		return api.updateErr
+	}
+	index := api.index(rule.ID)
+	if index == -1 {
+		return fmt.Errorf("rule %s: %s", rule.ID, govcd.ErrorEntityNotFound)
+	}
+	api.updatedId = append(api.updatedId, rule.ID)
+	updatedRule := *rule
+	api.rules[index] = &updatedRule
 	return nil
 }
 
@@ -75,16 +102,26 @@ func (api *fakeDfwRuleApi) deleteRule(id string) error {
 	return nil
 }
 
+func (api *fakeDfwRuleApi) clone() []*types.DistributedFirewallRule {
+	var rules []*types.DistributedFirewallRule
+	for _, rule := range api.rules {
+		ruleCopy := *rule
+		rules = append(rules, &ruleCopy)
+	}
+	return rules
+}
+
 func (api *fakeDfwRuleApi) index(id string) int {
 	return slices.IndexFunc(api.rules, func(rule *types.DistributedFirewallRule) bool { return rule.ID == id })
 }
 
-func (api *fakeDfwRuleApi) ids() []string {
-	var ids []string
+// summary returns the rules as "ID:name:description"
+func (api *fakeDfwRuleApi) summary() []string {
+	var rules []string
 	for _, rule := range api.rules {
-		ids = append(ids, rule.ID)
+		rules = append(rules, rule.ID+":"+rule.Name+":"+rule.Description)
 	}
-	return ids
+	return rules
 }
 
 func dfwRules(ids ...string) []*types.DistributedFirewallRule {
@@ -95,23 +132,36 @@ func dfwRules(ids ...string) []*types.DistributedFirewallRule {
 	return rules
 }
 
-// lostUpdate simulates another writer that read the list before our write and wrote it back after,
-// replacing our rule with a rule of its own
-func lostUpdate(api *fakeDfwRuleApi, _ int) {
-	for index, rule := range api.rules {
-		if strings.HasPrefix(rule.ID, "new-") {
-			api.rules[index] = &types.DistributedFirewallRule{ID: "other-" + rule.ID, Name: "other team rule"}
+// replaceByOtherWriter simulates another writer that read the list before our write and wrote it
+// back after, replacing our new rule with a rule of its own with the given name
+func replaceByOtherWriter(name string) func(api *fakeDfwRuleApi, attempt int) {
+	return func(api *fakeDfwRuleApi, attempt int) {
+		for index, rule := range api.rules {
+			if rule.ID == fmt.Sprintf("new-%d", attempt) {
+				api.rules[index] = &types.DistributedFirewallRule{ID: "other-" + rule.ID, Name: name}
+			}
 		}
 	}
 }
 
-// moveBelowAnchor simulates another writer that moved our first rule to the bottom of the list, below
-// the rule it was created above
-func moveBelowAnchor(api *fakeDfwRuleApi, attempt int) {
-	if attempt != 1 {
-		return
+// onFirstAttempt runs change only after the first write
+func onFirstAttempt(change func(api *fakeDfwRuleApi, attempt int)) func(api *fakeDfwRuleApi, attempt int) {
+	return func(api *fakeDfwRuleApi, attempt int) {
+		if attempt == 1 {
+			change(api, attempt)
+		}
 	}
-	index := api.index("new-1")
+}
+
+// moveToBottom simulates another writer that moved our first rule to the bottom of the list, below
+// the rule it was created above
+func moveToBottom(api *fakeDfwRuleApi, _ int) {
+	moveToBottomById(api, "new-1")
+}
+
+// moveToBottomById moves the rule with the given ID to the bottom of the list
+func moveToBottomById(api *fakeDfwRuleApi, id string) {
+	index := api.index(id)
 	rule := api.rules[index]
 	api.rules = append(slices.Delete(api.rules, index, index+1), rule)
 }
@@ -125,21 +175,24 @@ func Test_createDistributedFirewallRuleWithVerification(t *testing.T) {
 		name        string
 		api         *fakeDfwRuleApi
 		aboveRuleId string
+		markerErr   error
 		// cancelled runs the create with a context that is already cancelled
 		cancelled bool
 
 		wantId      string
 		wantErr     string
 		wantCreates int
+		wantUpdated []string
 		wantDeleted []string
-		wantIds     []string
+		wantRules   []string
 	}{
 		{
 			name:        "created at the bottom",
 			api:         &fakeDfwRuleApi{rules: dfwRules("a", "b")},
 			wantId:      "new-1",
 			wantCreates: 1,
-			wantIds:     []string{"a", "b", "new-1"},
+			wantUpdated: []string{"new-1"},
+			wantRules:   []string{"a:rule a:", "b:rule b:", "new-1:my rule:my description"},
 		},
 		{
 			name:        "created above rule",
@@ -147,124 +200,195 @@ func Test_createDistributedFirewallRuleWithVerification(t *testing.T) {
 			aboveRuleId: "deny-all",
 			wantId:      "new-1",
 			wantCreates: 1,
-			wantIds:     []string{"a", "new-1", "deny-all"},
+			wantUpdated: []string{"new-1"},
+			wantRules:   []string{"a:rule a:", "new-1:my rule:my description", "deny-all:rule deny-all:"},
 		},
 		{
 			name: "lost update is retried and the other writer's rule is kept",
 			api: &fakeDfwRuleApi{
+				rules:       dfwRules("a", "deny-all"),
+				afterCreate: onFirstAttempt(replaceByOtherWriter("other team rule")),
+			},
+			aboveRuleId: "deny-all",
+			wantId:      "new-2",
+			wantCreates: 2,
+			wantUpdated: []string{"new-2"},
+			wantRules: []string{"a:rule a:", "other-new-1:other team rule:", "new-2:my rule:my description",
+				"deny-all:rule deny-all:"},
+		},
+		{
+			name: "other writer's rule with the same name is not taken over",
+			api: &fakeDfwRuleApi{
+				rules:       dfwRules("a", "deny-all"),
+				afterCreate: onFirstAttempt(replaceByOtherWriter("my rule")),
+			},
+			aboveRuleId: "deny-all",
+			wantId:      "new-2",
+			wantCreates: 2,
+			wantUpdated: []string{"new-2"},
+			wantRules: []string{"a:rule a:", "other-new-1:my rule:", "new-2:my rule:my description",
+				"deny-all:rule deny-all:"},
+		},
+		{
+			name: "other writer's rule with the same name below the anchor is not removed",
+			api: &fakeDfwRuleApi{
 				rules: dfwRules("a", "deny-all"),
-				afterCreate: func(api *fakeDfwRuleApi, attempt int) {
-					if attempt == 1 {
-						lostUpdate(api, attempt)
-					}
-				},
+				afterCreate: onFirstAttempt(func(api *fakeDfwRuleApi, attempt int) {
+					replaceByOtherWriter("my rule")(api, attempt)
+					moveToBottomById(api, "other-new-1")
+				}),
 			},
 			aboveRuleId: "deny-all",
 			wantId:      "new-2",
 			wantCreates: 2,
-			wantIds:     []string{"a", "other-new-1", "new-2", "deny-all"},
+			wantUpdated: []string{"new-2"},
+			wantRules: []string{"a:rule a:", "new-2:my rule:my description", "deny-all:rule deny-all:",
+				"other-new-1:my rule:"},
 		},
 		{
-			name:        "misplaced rule is removed and retried",
-			api:         &fakeDfwRuleApi{rules: dfwRules("a", "deny-all"), afterCreate: moveBelowAnchor},
-			aboveRuleId: "deny-all",
-			wantId:      "new-2",
-			wantCreates: 2,
-			wantDeleted: []string{"new-1"},
-			wantIds:     []string{"a", "new-2", "deny-all"},
-		},
-		{
-			name: "misplaced rule that is already gone is not an error",
-			api: &fakeDfwRuleApi{
-				rules:       dfwRules("a", "deny-all"),
-				afterCreate: moveBelowAnchor,
-				deleteErr:   fmt.Errorf("rule new-1: %s", govcd.ErrorEntityNotFound),
-			},
-			aboveRuleId: "deny-all",
-			wantId:      "new-2",
-			wantCreates: 2,
-			// the fake does not remove the rule when it reports it as not found
-			wantIds: []string{"a", "new-2", "deny-all", "new-1"},
-		},
-		{
-			name: "rule that cannot be removed is returned with an error",
-			api: &fakeDfwRuleApi{
-				rules:       dfwRules("a", "deny-all"),
-				afterCreate: moveBelowAnchor,
-				deleteErr:   someError,
-			},
-			aboveRuleId: "deny-all",
-			wantId:      "new-1",
-			wantErr:     "was not above rule 'deny-all' after create and could not be removed: HTTP 503",
-			wantCreates: 1,
-			wantIds:     []string{"a", "deny-all", "new-1"},
-		},
-		{
-			name: "several new rules with the same name are not removed",
+			name: "same name rule added at the same time is ignored",
 			api: &fakeDfwRuleApi{
 				rules: dfwRules("a"),
 				afterCreate: func(api *fakeDfwRuleApi, _ int) {
 					api.rules = append(api.rules, &types.DistributedFirewallRule{ID: "other", Name: "my rule"})
 				},
 			},
-			wantErr:     "found 2 new rules named 'my rule' (new-1, other)",
+			wantId:      "new-1",
 			wantCreates: 1,
-			wantIds:     []string{"a", "new-1", "other"},
+			wantUpdated: []string{"new-1"},
+			wantRules:   []string{"a:rule a:", "new-1:my rule:my description", "other:my rule:"},
+		},
+		{
+			name:        "misplaced rule is removed and retried",
+			api:         &fakeDfwRuleApi{rules: dfwRules("a", "deny-all"), afterCreate: onFirstAttempt(moveToBottom)},
+			aboveRuleId: "deny-all",
+			wantId:      "new-2",
+			wantCreates: 2,
+			wantUpdated: []string{"new-2"},
+			wantDeleted: []string{"new-1"},
+			wantRules:   []string{"a:rule a:", "new-2:my rule:my description", "deny-all:rule deny-all:"},
+		},
+		{
+			name: "misplaced rule that is already gone is not an error",
+			api: &fakeDfwRuleApi{
+				rules:       dfwRules("a", "deny-all"),
+				afterCreate: onFirstAttempt(moveToBottom),
+				deleteErr:   fmt.Errorf("rule new-1: %s", govcd.ErrorEntityNotFound),
+			},
+			aboveRuleId: "deny-all",
+			wantId:      "new-2",
+			wantCreates: 2,
+			wantUpdated: []string{"new-2"},
+			// the fake does not remove the rule when it reports it as not found
+			wantRules: []string{"a:rule a:", "new-2:my rule:my description", "deny-all:rule deny-all:",
+				"new-1:my rule:marker-1"},
+		},
+		{
+			name: "misplaced rule that cannot be removed is returned with an error",
+			api: &fakeDfwRuleApi{
+				rules:       dfwRules("a", "deny-all"),
+				afterCreate: onFirstAttempt(moveToBottom),
+				deleteErr:   someError,
+			},
+			aboveRuleId: "deny-all",
+			wantId:      "new-1",
+			wantErr:     "was not above rule 'deny-all' after create and could not be removed: HTTP 503",
+			wantCreates: 1,
+			wantRules:   []string{"a:rule a:", "deny-all:rule deny-all:", "new-1:my rule:marker-1"},
+		},
+		{
+			name:        "rule that cannot be configured is returned with an error",
+			api:         &fakeDfwRuleApi{rules: dfwRules("a"), updateErr: someError},
+			wantId:      "new-1",
+			wantErr:     "rule 'my rule' (new-1) was created, but its configuration could not be applied: HTTP 503",
+			wantCreates: 1,
+			wantRules:   []string{"a:rule a:", "new-1:my rule:marker-1"},
+		},
+		{
+			name:        "write that reported an error is found",
+			api:         &fakeDfwRuleApi{rules: dfwRules("a"), readBackErr: someError},
+			wantId:      "new-1",
+			wantCreates: 1,
+			wantUpdated: []string{"new-1"},
+			wantRules:   []string{"a:rule a:", "new-1:my rule:my description"},
 		},
 		{
 			name: "verification read is retried",
 			api: &fakeDfwRuleApi{
-				rules:    dfwRules("a"),
-				listErrs: []error{nil, someError, someError},
+				rules:      dfwRules("a"),
+				noReadBack: true,
+				listErrs:   []error{someError, someError},
 			},
 			wantId:      "new-1",
 			wantCreates: 1,
-			wantIds:     []string{"a", "new-1"},
+			wantUpdated: []string{"new-1"},
+			wantRules:   []string{"a:rule a:", "new-1:my rule:my description"},
 		},
 		{
-			name: "verification read keeps failing",
+			name: "verification reads keep failing",
 			api: &fakeDfwRuleApi{
-				rules:    dfwRules("a"),
-				listErrs: []error{nil, someError, someError, someError},
+				rules:      dfwRules("a"),
+				noReadBack: true,
+				listErrs:   []error{someError, someError, someError},
 			},
-			wantErr:     "rule 'my rule' was written but could not be verified",
+			wantErr:     "rule 'my rule' was written but could not be verified, check the VDC Group for a rule with description 'marker-1'",
 			wantCreates: 1,
-			wantIds:     []string{"a", "new-1"},
+			wantRules:   []string{"a:rule a:", "new-1:my rule:marker-1"},
+		},
+		{
+			name: "write that reported an error cannot be verified",
+			api: &fakeDfwRuleApi{
+				rules:       dfwRules("a"),
+				readBackErr: someError,
+				listErrs:    []error{someError, someError, someError},
+			},
+			wantErr:     "check the VDC Group for a rule with description 'marker-1'",
+			wantCreates: 1,
+			wantRules:   []string{"a:rule a:", "new-1:my rule:marker-1"},
 		},
 		{
 			name: "gives up after all attempts",
 			api: &fakeDfwRuleApi{
 				rules:       dfwRules("a"),
-				afterCreate: lostUpdate,
+				afterCreate: replaceByOtherWriter("other team rule"),
 			},
 			wantErr:     fmt.Sprintf("gave up after %d attempts: rule 'my rule' was not found after create", dfwRuleCreateAttempts),
 			wantCreates: dfwRuleCreateAttempts,
-			wantIds:     []string{"a", "other-new-1", "other-new-2", "other-new-3", "other-new-4", "other-new-5"},
+			wantRules: []string{"a:rule a:", "other-new-1:other team rule:", "other-new-2:other team rule:",
+				"other-new-3:other team rule:", "other-new-4:other team rule:", "other-new-5:other team rule:"},
 		},
 		{
 			name: "cancelled context stops retrying",
 			api: &fakeDfwRuleApi{
 				rules:       dfwRules("a"),
-				afterCreate: lostUpdate,
+				afterCreate: replaceByOtherWriter("other team rule"),
 			},
 			cancelled:   true,
 			wantErr:     "stopped retrying after 1 attempts (rule 'my rule' was not found after create): context canceled",
 			wantCreates: 1,
-			wantIds:     []string{"a", "other-new-1"},
+			wantRules:   []string{"a:rule a:", "other-new-1:other team rule:"},
 		},
 		{
 			name:        "create error is returned",
 			api:         &fakeDfwRuleApi{rules: dfwRules("a"), createErr: someError},
 			wantErr:     "HTTP 503",
 			wantCreates: 0,
-			wantIds:     []string{"a"},
+			wantRules:   []string{"a:rule a:"},
 		},
 		{
-			name:        "list error before create is returned",
-			api:         &fakeDfwRuleApi{rules: dfwRules("a"), listErrs: []error{someError}},
-			wantErr:     "error retrieving Distributed Firewall Rules: HTTP 503",
+			name:        "create error that cannot be checked is returned",
+			api:         &fakeDfwRuleApi{rules: dfwRules("a"), createErr: someError, listErrs: []error{someError, someError, someError}},
+			wantErr:     "HTTP 503 Service Unavailable. The rules could not be read to check whether rule 'my rule' was created anyway",
 			wantCreates: 0,
-			wantIds:     []string{"a"},
+			wantRules:   []string{"a:rule a:"},
+		},
+		{
+			name:        "marker error is returned",
+			api:         &fakeDfwRuleApi{rules: dfwRules("a")},
+			markerErr:   fmt.Errorf("no randomness"),
+			wantErr:     "no randomness",
+			wantCreates: 0,
+			wantRules:   []string{"a:rule a:"},
 		},
 	}
 	for _, tt := range tests {
@@ -278,9 +402,17 @@ func Test_createDistributedFirewallRuleWithVerification(t *testing.T) {
 				// a delay that would make the test hang if the cancelled context were not honoured
 				retryDelay = time.Hour
 			}
+			markers := 0
+			newMarker := func() (string, error) {
+				if tt.markerErr != nil {
+					return "", tt.markerErr
+				}
+				markers++
+				return fmt.Sprintf("marker-%d", markers), nil
+			}
 
 			gotId, err := createDistributedFirewallRuleWithVerification(ctx, tt.api, tt.aboveRuleId,
-				&types.DistributedFirewallRule{Name: "my rule"}, retryDelay)
+				&types.DistributedFirewallRule{Name: "my rule", Description: "my description"}, retryDelay, newMarker)
 
 			if tt.wantErr == "" && err != nil {
 				t.Fatalf("unexpected error: %s", err)
@@ -294,13 +426,34 @@ func Test_createDistributedFirewallRuleWithVerification(t *testing.T) {
 			if tt.api.creates != tt.wantCreates {
 				t.Errorf("creates = %d, want %d", tt.api.creates, tt.wantCreates)
 			}
+			if !slices.Equal(tt.api.updatedId, tt.wantUpdated) {
+				t.Errorf("updated = %v, want %v", tt.api.updatedId, tt.wantUpdated)
+			}
 			if !slices.Equal(tt.api.deletedId, tt.wantDeleted) {
 				t.Errorf("deleted = %v, want %v", tt.api.deletedId, tt.wantDeleted)
 			}
-			if !slices.Equal(tt.api.ids(), tt.wantIds) {
-				t.Errorf("rules = %v, want %v", tt.api.ids(), tt.wantIds)
+			if !slices.Equal(tt.api.summary(), tt.wantRules) {
+				t.Errorf("rules = %v, want %v", tt.api.summary(), tt.wantRules)
 			}
 		})
+	}
+}
+
+// Test_newDfwRuleCreateMarker checks that rule markers are unique
+func Test_newDfwRuleCreateMarker(t *testing.T) {
+	seen := make(map[string]bool)
+	for range 100 {
+		marker, err := newDfwRuleCreateMarker()
+		if err != nil {
+			t.Fatalf("unexpected error: %s", err)
+		}
+		if !strings.HasPrefix(marker, dfwRuleCreateMarkerPrefix) {
+			t.Errorf("marker %q does not start with %q", marker, dfwRuleCreateMarkerPrefix)
+		}
+		if seen[marker] {
+			t.Fatalf("marker %q was generated twice", marker)
+		}
+		seen[marker] = true
 	}
 }
 

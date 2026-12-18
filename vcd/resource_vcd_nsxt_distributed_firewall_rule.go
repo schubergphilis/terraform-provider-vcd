@@ -2,6 +2,8 @@ package vcd
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"fmt"
 	"log"
 	"strings"
@@ -159,9 +161,9 @@ func resourceVcdNsxtDistributedFirewallRuleCreate(ctx context.Context, d *schema
 		return diag.Errorf("[Distributed Firewall Rule create] error getting Distributed Firewall Rule type: %s", err)
 	}
 	ruleId, err := createDistributedFirewallRuleWithVerification(ctx, vdcGroupDfwRuleApi{vdcGroup: vdcGroup},
-		d.Get("above_rule_id").(string), firewallRuleType, dfwRuleCreateRetryDelay)
+		d.Get("above_rule_id").(string), firewallRuleType, dfwRuleCreateRetryDelay, newDfwRuleCreateMarker)
 	if err != nil {
-		// A rule that exists but could not be removed is kept in state, so that Terraform keeps tracking it
+		// A rule that exists but could not be removed or configured is kept in state, so that Terraform keeps tracking it
 		d.SetId(ruleId)
 		return diag.Errorf("[Distributed Firewall Rule create] error setting Distributed Firewall Rule: %s", err)
 	}
@@ -181,13 +183,19 @@ const dfwRuleVerifyReadAttempts = 3
 // dfwRuleCreateRetryDelay is the base delay between attempts. Attempt n waits n times this delay.
 const dfwRuleCreateRetryDelay = 2 * time.Second
 
+// dfwRuleCreateMarkerPrefix starts the description that marks a rule while it is being created
+const dfwRuleCreateMarkerPrefix = "terraform-provider-vcd create "
+
 // dfwRuleApi is the part of the VCD API that createDistributedFirewallRuleWithVerification uses. It
 // exists so that the retry logic can be unit tested without VCD.
 type dfwRuleApi interface {
 	// listRules returns all Distributed Firewall Rules of the VDC Group, in order
 	listRules() ([]*types.DistributedFirewallRule, error)
-	// createRule writes the rule above aboveRuleId, or at the bottom when aboveRuleId is empty
-	createRule(aboveRuleId string, rule *types.DistributedFirewallRule) error
+	// createRule writes the rule above aboveRuleId, or at the bottom when aboveRuleId is empty. It
+	// returns the rule list as read back after the write, or nil when that is not available.
+	createRule(aboveRuleId string, rule *types.DistributedFirewallRule) ([]*types.DistributedFirewallRule, error)
+	// updateRule updates the single rule with ID rule.ID
+	updateRule(rule *types.DistributedFirewallRule) error
 	// deleteRule deletes a single rule. It returns an error containing govcd.ErrorEntityNotFound when
 	// the rule does not exist.
 	deleteRule(id string) error
@@ -209,19 +217,34 @@ func (api vdcGroupDfwRuleApi) listRules() ([]*types.DistributedFirewallRule, err
 	return dfw.DistributedFirewallRuleContainer.Values, nil
 }
 
-func (api vdcGroupDfwRuleApi) createRule(aboveRuleId string, rule *types.DistributedFirewallRule) (err error) {
+func (api vdcGroupDfwRuleApi) createRule(aboveRuleId string, rule *types.DistributedFirewallRule) (rules []*types.DistributedFirewallRule, err error) {
 	// After writing the rule list, CreateDistributedFirewallRule reads it back and picks the new rule
 	// by its position. When a concurrent writer shortened the list in the meantime, that panics on an
 	// index out of range. The returned rule is not used, as it may belong to that other writer, and
-	// the caller finds the new rule itself, so the panic is turned into a successful write.
+	// the caller finds the new rule itself, so the panic is turned into a write whose result is unknown.
 	defer func() {
 		if r := recover(); r != nil {
 			log.Printf("[DEBUG] [Distributed Firewall Rule create] recovered from panic in CreateDistributedFirewallRule, "+
 				"the rule list was likely changed concurrently: %v", r)
-			err = nil
+			rules, err = nil, nil
 		}
 	}()
-	_, _, err = api.vdcGroup.CreateDistributedFirewallRule(aboveRuleId, rule)
+	dfw, _, err := api.vdcGroup.CreateDistributedFirewallRule(aboveRuleId, rule)
+	if err != nil {
+		return nil, err
+	}
+	if dfw == nil || dfw.DistributedFirewallRuleContainer == nil {
+		return nil, nil
+	}
+	return dfw.DistributedFirewallRuleContainer.Values, nil
+}
+
+func (api vdcGroupDfwRuleApi) updateRule(rule *types.DistributedFirewallRule) error {
+	existingRule, err := api.vdcGroup.GetDistributedFirewallRuleById(rule.ID)
+	if err != nil {
+		return err
+	}
+	_, err = existingRule.Update(rule)
 	return err
 }
 
@@ -231,6 +254,15 @@ func (api vdcGroupDfwRuleApi) deleteRule(id string) error {
 		return err
 	}
 	return rule.Delete()
+}
+
+// newDfwRuleCreateMarker returns a description that uniquely marks a rule while it is being created
+func newDfwRuleCreateMarker() (string, error) {
+	random := make([]byte, 16)
+	if _, err := rand.Read(random); err != nil {
+		return "", fmt.Errorf("error generating rule marker: %s", err)
+	}
+	return dfwRuleCreateMarkerPrefix + hex.EncodeToString(random), nil
 }
 
 // createDistributedFirewallRuleWithVerification creates a Distributed Firewall Rule and confirms
@@ -244,13 +276,16 @@ func (api vdcGroupDfwRuleApi) deleteRule(id string) error {
 //
 // VCD assigns rule IDs, and the rule returned by CreateDistributedFirewallRule is picked by position
 // from a list that a concurrent writer may already have changed, so it can be someone else's rule.
-// The new rule is therefore identified as the only rule with the requested name that was not in the
-// list before the write. A rule that cannot be identified that way is never deleted.
+// Rule names are not unique either. The rule is therefore written with a unique marker as its
+// description, and identified by that marker. Only a rule carrying the marker is ever deleted.
+// Once the rule is in place, its real configuration, including the description, is written to that
+// single rule.
 //
 // When the rule is missing, or is not above 'above_rule_id', it is removed and the write is retried.
-// When it exists but cannot be removed, its ID is returned together with an error, so that Terraform
-// keeps tracking it.
-func createDistributedFirewallRuleWithVerification(ctx context.Context, api dfwRuleApi, aboveRuleId string, rule *types.DistributedFirewallRule, retryDelay time.Duration) (string, error) {
+// When the rule exists but cannot be removed or configured, its ID is returned together with an
+// error, so that Terraform keeps tracking it.
+func createDistributedFirewallRuleWithVerification(ctx context.Context, api dfwRuleApi, aboveRuleId string,
+	rule *types.DistributedFirewallRule, retryDelay time.Duration, newMarker func() (string, error)) (string, error) {
 	var lastProblem string
 	for attempt := 1; attempt <= dfwRuleCreateAttempts; attempt++ {
 		if attempt > 1 {
@@ -259,42 +294,60 @@ func createDistributedFirewallRuleWithVerification(ctx context.Context, api dfwR
 			}
 		}
 
-		rulesBefore, err := api.listRules()
-		if err != nil {
-			return "", fmt.Errorf("error retrieving Distributed Firewall Rules: %s", err)
-		}
-		idsBefore := make(map[string]bool, len(rulesBefore))
-		for _, existingRule := range rulesBefore {
-			idsBefore[existingRule.ID] = true
-		}
-
-		err = api.createRule(aboveRuleId, rule)
+		marker, err := newMarker()
 		if err != nil {
 			return "", err
 		}
+		markedRule := *rule
+		markedRule.ID = ""
+		markedRule.Description = marker
 
-		rulesAfter, err := listDfwRulesWithRetry(ctx, api, retryDelay)
-		if err != nil {
-			return "", fmt.Errorf("rule '%s' was written but could not be verified, check the VDC Group "+
-				"for a rule with this name before retrying: %s", rule.Name, err)
+		rulesAfter, createErr := api.createRule(aboveRuleId, &markedRule)
+		if createErr != nil || rulesAfter == nil {
+			// The write may have succeeded even when it reported an error, for example when reading
+			// the rules back failed. Read the rules to find out.
+			var listErr error
+			rulesAfter, listErr = listDfwRulesWithRetry(ctx, api, retryDelay)
+			if listErr != nil {
+				if createErr != nil {
+					return "", fmt.Errorf("%s. The rules could not be read to check whether rule '%s' was created "+
+						"anyway, check the VDC Group for a rule with description '%s': %s", createErr, rule.Name, marker, listErr)
+				}
+				return "", fmt.Errorf("rule '%s' was written but could not be verified, check the VDC Group for a "+
+					"rule with description '%s' before retrying: %s", rule.Name, marker, listErr)
+			}
 		}
 
 		var newRuleIds []string
 		for _, existingRule := range rulesAfter {
-			if !idsBefore[existingRule.ID] && existingRule.Name == rule.Name {
+			if existingRule.Description == marker {
 				newRuleIds = append(newRuleIds, existingRule.ID)
 			}
 		}
 
 		switch {
-		case len(newRuleIds) > 1:
-			return "", fmt.Errorf("found %d new rules named '%s' (%s) after create, another writer is likely "+
-				"creating rules with the same name. None of them were removed", len(newRuleIds), rule.Name,
-				strings.Join(newRuleIds, ", "))
+		case len(newRuleIds) == 0 && createErr != nil:
+			return "", createErr
 		case len(newRuleIds) == 0:
 			lastProblem = fmt.Sprintf("rule '%s' was not found after create", rule.Name)
+		case len(newRuleIds) > 1:
+			// Cannot happen as the marker is unique, but never delete rules that are not certainly ours
+			return "", fmt.Errorf("found %d rules with description '%s' (%s) after create. None of them were removed",
+				len(newRuleIds), marker, strings.Join(newRuleIds, ", "))
 		case dfwRuleIsAbove(rulesAfter, newRuleIds[0], aboveRuleId):
-			return newRuleIds[0], nil
+			newRuleId := newRuleIds[0]
+			if createErr != nil {
+				log.Printf("[DEBUG] [Distributed Firewall Rule create] rule '%s' (%s) was created although the "+
+					"create reported an error: %s", rule.Name, newRuleId, createErr)
+			}
+			configuredRule := *rule
+			configuredRule.ID = newRuleId
+			err = api.updateRule(&configuredRule)
+			if err != nil {
+				return newRuleId, fmt.Errorf("rule '%s' (%s) was created, but its configuration could not be "+
+					"applied: %s", rule.Name, newRuleId, err)
+			}
+			return newRuleId, nil
 		default:
 			newRuleId := newRuleIds[0]
 			lastProblem = fmt.Sprintf("rule '%s' (%s) was not above rule '%s' after create", rule.Name, newRuleId, aboveRuleId)
