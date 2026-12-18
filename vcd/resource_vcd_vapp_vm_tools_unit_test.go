@@ -3,7 +3,9 @@
 package vcd
 
 import (
+	"fmt"
 	"reflect"
+	"slices"
 	"testing"
 )
 
@@ -196,6 +198,186 @@ func Test_allDhcpNicIpsKnown(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			if got := allDhcpNicIpsKnown(tt.dhcpNicIndexes, tt.knownIps); got != tt.want {
 				t.Errorf("allDhcpNicIpsKnown() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+// Test_setDhcpNicIps checks how long a VM read waits for DHCP IPs and which IP each DHCP NIC gets
+func Test_setDhcpNicIps(t *testing.T) {
+	// NIC 0 and 2 use DHCP, NIC 1 uses a pool IP
+	currentNics := func() []map[string]interface{} {
+		return []map[string]interface{}{
+			{"mac": "00:50:56:00:00:01", "name": "net-a", "ip_allocation_mode": "DHCP", "ip": ""},
+			{"mac": "00:50:56:00:00:02", "name": "net-b", "ip_allocation_mode": "POOL", "ip": "10.0.1.10"},
+			{"mac": "00:50:56:00:00:03", "name": "net-c", "ip_allocation_mode": "DHCP", "ip": ""},
+		}
+	}
+	previousNics := func(ip0, ip2 string) []interface{} {
+		return []interface{}{
+			map[string]interface{}{"mac": "00:50:56:00:00:01", "name": "net-a", "ip_allocation_mode": "DHCP", "ip": ip0},
+			map[string]interface{}{"mac": "00:50:56:00:00:02", "name": "net-b", "ip_allocation_mode": "POOL", "ip": "10.0.1.10"},
+			map[string]interface{}{"mac": "00:50:56:00:00:03", "name": "net-c", "ip_allocation_mode": "DHCP", "ip": ip2},
+		}
+	}
+	changedMac := previousNics("10.0.0.10", "10.0.2.10")
+	changedMac[2].(map[string]interface{})["mac"] = "00:50:56:00:00:99"
+
+	tests := []struct {
+		name           string
+		previousNics   []interface{}
+		reuse          bool
+		maxWaitSeconds int
+		reportedIps    []string
+		reportTimeout  bool
+		reportErr      error
+
+		wantWaitSeconds int
+		wantIps         []string
+		wantTimedOut    bool
+		wantErr         bool
+	}{
+		{
+			name:            "refresh with known IPs waits briefly",
+			previousNics:    previousNics("10.0.0.10", "10.0.2.10"),
+			reuse:           true,
+			maxWaitSeconds:  600,
+			reportedIps:     []string{"10.0.0.10", "10.0.2.10"},
+			wantWaitSeconds: dhcpRefreshQuickCheckSeconds,
+			wantIps:         []string{"10.0.0.10", "10.0.1.10", "10.0.2.10"},
+		},
+		{
+			name:            "refresh does not increase a shorter configured wait",
+			previousNics:    previousNics("10.0.0.10", "10.0.2.10"),
+			reuse:           true,
+			maxWaitSeconds:  10,
+			reportedIps:     []string{"10.0.0.10", "10.0.2.10"},
+			wantWaitSeconds: 10,
+			wantIps:         []string{"10.0.0.10", "10.0.1.10", "10.0.2.10"},
+		},
+		{
+			name:            "refresh keeps known IPs when nothing is reported",
+			previousNics:    previousNics("10.0.0.10", "10.0.2.10"),
+			reuse:           true,
+			maxWaitSeconds:  600,
+			reportedIps:     []string{"", ""},
+			reportTimeout:   true,
+			wantWaitSeconds: dhcpRefreshQuickCheckSeconds,
+			wantIps:         []string{"10.0.0.10", "10.0.1.10", "10.0.2.10"},
+		},
+		{
+			name:            "refresh uses newly reported IPs",
+			previousNics:    previousNics("10.0.0.10", "10.0.2.10"),
+			reuse:           true,
+			maxWaitSeconds:  600,
+			reportedIps:     []string{"10.0.0.20", ""},
+			reportTimeout:   true,
+			wantWaitSeconds: dhcpRefreshQuickCheckSeconds,
+			wantIps:         []string{"10.0.0.20", "10.0.1.10", "10.0.2.10"},
+		},
+		{
+			name:            "refresh with partially known IPs waits the full time",
+			previousNics:    previousNics("10.0.0.10", ""),
+			reuse:           true,
+			maxWaitSeconds:  600,
+			reportedIps:     []string{"", ""},
+			reportTimeout:   true,
+			wantWaitSeconds: 600,
+			wantIps:         []string{"10.0.0.10", "10.0.1.10", ""},
+			wantTimedOut:    true,
+		},
+		{
+			name:            "refresh of a changed NIC waits the full time and does not reuse its IP",
+			previousNics:    changedMac,
+			reuse:           true,
+			maxWaitSeconds:  600,
+			reportedIps:     []string{"", ""},
+			reportTimeout:   true,
+			wantWaitSeconds: 600,
+			wantIps:         []string{"10.0.0.10", "10.0.1.10", ""},
+			wantTimedOut:    true,
+		},
+		{
+			name:            "update waits the full time and does not reuse known IPs",
+			previousNics:    previousNics("10.0.0.10", "10.0.2.10"),
+			reuse:           false,
+			maxWaitSeconds:  600,
+			reportedIps:     []string{"", "10.0.2.20"},
+			reportTimeout:   true,
+			wantWaitSeconds: 600,
+			wantIps:         []string{"", "10.0.1.10", "10.0.2.20"},
+			wantTimedOut:    true,
+		},
+		{
+			name:            "create waits the full time",
+			previousNics:    nil,
+			reuse:           false,
+			maxWaitSeconds:  600,
+			reportedIps:     []string{"10.0.0.10", "10.0.2.10"},
+			wantWaitSeconds: 600,
+			wantIps:         []string{"10.0.0.10", "10.0.1.10", "10.0.2.10"},
+		},
+		{
+			name:            "timeout of a configured wait shorter than the quick check is reported",
+			previousNics:    previousNics("10.0.0.10", "10.0.2.10"),
+			reuse:           true,
+			maxWaitSeconds:  10,
+			reportedIps:     []string{"", ""},
+			reportTimeout:   true,
+			wantWaitSeconds: 10,
+			wantIps:         []string{"10.0.0.10", "10.0.1.10", "10.0.2.10"},
+			wantTimedOut:    true,
+		},
+		{
+			name:            "wait error",
+			reuse:           false,
+			maxWaitSeconds:  600,
+			reportErr:       fmt.Errorf("HTTP 503"),
+			wantWaitSeconds: 600,
+			wantIps:         []string{"", "10.0.1.10", ""},
+			wantErr:         true,
+		},
+		{
+			name:            "wrong number of IPs",
+			reuse:           false,
+			maxWaitSeconds:  600,
+			reportedIps:     []string{"10.0.0.10"},
+			wantWaitSeconds: 600,
+			wantIps:         []string{"", "10.0.1.10", ""},
+			wantErr:         true,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			nets := currentNics()
+			dhcpNicIndexes := []int{0, 2}
+			var gotWaitSeconds int
+			waitForIps := func(nicIndexes []int, maxWaitSeconds int) ([]string, bool, error) {
+				if !slices.Equal(nicIndexes, dhcpNicIndexes) {
+					t.Errorf("waited for NICs %v, want %v", nicIndexes, dhcpNicIndexes)
+				}
+				gotWaitSeconds = maxWaitSeconds
+				return tt.reportedIps, tt.reportTimeout, tt.reportErr
+			}
+
+			gotTimedOut, err := setDhcpNicIps("test-vm", nets, tt.previousNics, tt.reuse, dhcpNicIndexes,
+				tt.maxWaitSeconds, waitForIps)
+
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("error = %v, wantErr %v", err, tt.wantErr)
+			}
+			if gotWaitSeconds != tt.wantWaitSeconds {
+				t.Errorf("waited %d seconds, want %d", gotWaitSeconds, tt.wantWaitSeconds)
+			}
+			if gotTimedOut != tt.wantTimedOut {
+				t.Errorf("full wait timed out = %v, want %v", gotTimedOut, tt.wantTimedOut)
+			}
+			var gotIps []string
+			for _, nic := range nets {
+				gotIps = append(gotIps, nic["ip"].(string))
+			}
+			if !slices.Equal(gotIps, tt.wantIps) {
+				t.Errorf("IPs = %v, want %v", gotIps, tt.wantIps)
 			}
 		})
 	}
