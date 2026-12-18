@@ -27,7 +27,9 @@ type fakeDfwRuleApi struct {
 	// noReadBack makes createRule return no rule list, as after a recovered panic
 	noReadBack bool
 	updateErr  error
-	deleteErr  error
+	// beforeUpdate runs before each update, to simulate another writer changing the list in between
+	beforeUpdate func(api *fakeDfwRuleApi)
+	deleteErr    error
 	// listErrs holds the result of successive listRules calls; once it is empty, listRules succeeds
 	listErrs []error
 
@@ -76,6 +78,10 @@ func (api *fakeDfwRuleApi) createRule(aboveRuleId string, rule *types.Distribute
 }
 
 func (api *fakeDfwRuleApi) updateRule(rule *types.DistributedFirewallRule) error {
+	if api.beforeUpdate != nil {
+		api.beforeUpdate(api)
+		api.beforeUpdate = nil
+	}
 	if api.updateErr != nil {
 		return api.updateErr
 	}
@@ -303,6 +309,23 @@ func Test_createDistributedFirewallRuleWithVerification(t *testing.T) {
 			wantErr:     "rule 'my rule' (new-1) was created, but its configuration could not be applied: HTTP 503",
 			wantCreates: 1,
 			wantRules:   []string{"a:rule a:", "new-1:my rule:marker-1"},
+		},
+		{
+			name: "rule removed before it is configured is retried",
+			api: &fakeDfwRuleApi{
+				rules: dfwRules("a", "deny-all"),
+				beforeUpdate: func(api *fakeDfwRuleApi) {
+					// another writer wrote back a list without our rule
+					api.rules = slices.DeleteFunc(api.rules, func(rule *types.DistributedFirewallRule) bool {
+						return rule.ID == "new-1"
+					})
+				},
+			},
+			aboveRuleId: "deny-all",
+			wantId:      "new-2",
+			wantCreates: 2,
+			wantUpdated: []string{"new-2"},
+			wantRules:   []string{"a:rule a:", "new-2:my rule:my description", "deny-all:rule deny-all:"},
 		},
 		{
 			name:        "write that reported an error is found",

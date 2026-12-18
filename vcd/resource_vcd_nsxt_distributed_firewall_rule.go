@@ -194,7 +194,8 @@ type dfwRuleApi interface {
 	// createRule writes the rule above aboveRuleId, or at the bottom when aboveRuleId is empty. It
 	// returns the rule list as read back after the write, or nil when that is not available.
 	createRule(aboveRuleId string, rule *types.DistributedFirewallRule) ([]*types.DistributedFirewallRule, error)
-	// updateRule updates the single rule with ID rule.ID
+	// updateRule updates the single rule with ID rule.ID. It returns an error containing
+	// govcd.ErrorEntityNotFound when the rule does not exist.
 	updateRule(rule *types.DistributedFirewallRule) error
 	// deleteRule deletes a single rule. It returns an error containing govcd.ErrorEntityNotFound when
 	// the rule does not exist.
@@ -244,7 +245,10 @@ func (api vdcGroupDfwRuleApi) updateRule(rule *types.DistributedFirewallRule) er
 	if err != nil {
 		return err
 	}
-	_, err = existingRule.Update(rule)
+	// An update must include the current version of the rule, or VCD rejects it
+	ruleWithVersion := *rule
+	ruleWithVersion.Version = existingRule.Rule.Version
+	_, err = existingRule.Update(&ruleWithVersion)
 	return err
 }
 
@@ -343,11 +347,16 @@ func createDistributedFirewallRuleWithVerification(ctx context.Context, api dfwR
 			configuredRule := *rule
 			configuredRule.ID = newRuleId
 			err = api.updateRule(&configuredRule)
-			if err != nil {
+			if err == nil {
+				return newRuleId, nil
+			}
+			if !govcd.ContainsNotFound(err) {
 				return newRuleId, fmt.Errorf("rule '%s' (%s) was created, but its configuration could not be "+
 					"applied: %s", rule.Name, newRuleId, err)
 			}
-			return newRuleId, nil
+			// Another writer removed the rule after it was verified, which is another lost update
+			lastProblem = fmt.Sprintf("rule '%s' (%s) was removed before its configuration could be applied",
+				rule.Name, newRuleId)
 		default:
 			newRuleId := newRuleIds[0]
 			lastProblem = fmt.Sprintf("rule '%s' (%s) was not above rule '%s' after create", rule.Name, newRuleId, aboveRuleId)
@@ -443,6 +452,8 @@ func resourceVcdNsxtDistributedFirewallRuleUpdate(ctx context.Context, d *schema
 	}
 
 	firewallRuleType.ID = rule.Rule.ID
+	// An update must include the current version of the rule, or VCD rejects it
+	firewallRuleType.Version = rule.Rule.Version
 	_, err = rule.Update(firewallRuleType)
 	if err != nil {
 		return diag.Errorf("[Distributed Firewall Rule update] errorupdating Distributed Firewall Rule: %s", err)
