@@ -158,77 +158,183 @@ func resourceVcdNsxtDistributedFirewallRuleCreate(ctx context.Context, d *schema
 	if err != nil {
 		return diag.Errorf("[Distributed Firewall Rule create] error getting Distributed Firewall Rule type: %s", err)
 	}
-	singleRule, err := createDistributedFirewallRuleWithVerification(vdcGroup, d.Get("above_rule_id").(string), firewallRuleType)
+	ruleId, err := createDistributedFirewallRuleWithVerification(ctx, vdcGroupDfwRuleApi{vdcGroup: vdcGroup},
+		d.Get("above_rule_id").(string), firewallRuleType, dfwRuleCreateRetryDelay)
 	if err != nil {
+		// A rule that exists but could not be removed is kept in state, so that Terraform keeps tracking it
+		d.SetId(ruleId)
 		return diag.Errorf("[Distributed Firewall Rule create] error setting Distributed Firewall Rule: %s", err)
 	}
 
-	d.SetId(singleRule.Rule.ID)
+	d.SetId(ruleId)
 
-	return resourceVcdNsxtDistributedFirewallRuleRead(ctx, d, meta)
+	return readAfterWrite(ctx, d, meta, resourceVcdNsxtDistributedFirewallRuleRead, "Distributed Firewall Rule")
 }
 
-// dfwRuleCreateVerifyAttempts bounds how many times createDistributedFirewallRuleWithVerification
-// retries after a lost update before giving up.
-const dfwRuleCreateVerifyAttempts = 5
+// dfwRuleCreateAttempts bounds how many times createDistributedFirewallRuleWithVerification writes a
+// rule after a lost or misplaced update before giving up.
+const dfwRuleCreateAttempts = 5
 
-// createDistributedFirewallRuleWithVerification creates a Distributed Firewall Rule and then
-// confirms it actually landed in the requested position before returning.
-//
-// CreateDistributedFirewallRule works by reading the *entire* rule list for the VDC group, splicing
-// in the new rule, and writing the whole list back - there is no compare-and-swap on that endpoint
-// (see its own doc comment: "Running this function concurrently will corrupt firewall rules"). A VDC
-// group's DFW policy is commonly shared across several independent teams/pipelines, each with their
-// own Terraform run; the in-process 'lockParentVdcGroup' mutex only serializes goroutines within
-// this one provider process, so it cannot prevent a concurrent writer in another process from
-// reading a stale list at the same time and overwriting our just-added rule, silently dropping it or
-// leaving it below 'above_rule_id'. Detect that by re-reading the rule list after create and
-// retrying (from scratch, since the anchor may have moved) if our rule isn't where we asked for it.
-func createDistributedFirewallRuleWithVerification(vdcGroup *govcd.VdcGroup, aboveRuleId string, firewallRuleType *types.DistributedFirewallRule) (*govcd.DistributedFirewallRule, error) {
-	var lastErr error
-	for attempt := 1; attempt <= dfwRuleCreateVerifyAttempts; attempt++ {
-		_, singleRule, err := vdcGroup.CreateDistributedFirewallRule(aboveRuleId, firewallRuleType)
-		if err != nil {
-			return nil, err
-		}
+// dfwRuleVerifyReadAttempts bounds how many times the rule list is read to verify a rule that was written
+const dfwRuleVerifyReadAttempts = 3
 
-		inPosition, err := distributedFirewallRuleIsInExpectedPosition(vdcGroup, singleRule.Rule.ID, aboveRuleId)
-		if err != nil {
-			return nil, fmt.Errorf("error verifying position of newly created Distributed Firewall Rule: %s", err)
-		}
-		if inPosition {
-			return singleRule, nil
-		}
+// dfwRuleCreateRetryDelay is the base delay between attempts. Attempt n waits n times this delay.
+const dfwRuleCreateRetryDelay = 2 * time.Second
 
-		log.Printf("[DEBUG] [Distributed Firewall Rule create] rule '%s' was not found in its expected "+
-			"position after create (attempt %d/%d) - a concurrent writer likely overwrote the shared rule "+
-			"list. Removing it and retrying.", singleRule.Rule.ID, attempt, dfwRuleCreateVerifyAttempts)
-
-		// Clean up whatever landed in the wrong spot (if it still exists at all) before retrying, so
-		// retries don't accumulate duplicate/orphaned rules.
-		if existingRule, getErr := vdcGroup.GetDistributedFirewallRuleById(singleRule.Rule.ID); getErr == nil {
-			_ = existingRule.Delete()
-		}
-
-		lastErr = fmt.Errorf("rule was not in its expected position")
-		time.Sleep(time.Duration(attempt) * 2 * time.Second)
-	}
-
-	return nil, fmt.Errorf("gave up creating Distributed Firewall Rule in its expected position after %d attempts: %s",
-		dfwRuleCreateVerifyAttempts, lastErr)
+// dfwRuleApi is the part of the VCD API that createDistributedFirewallRuleWithVerification uses. It
+// exists so that the retry logic can be unit tested without VCD.
+type dfwRuleApi interface {
+	// listRules returns all Distributed Firewall Rules of the VDC Group, in order
+	listRules() ([]*types.DistributedFirewallRule, error)
+	// createRule writes the rule above aboveRuleId, or at the bottom when aboveRuleId is empty
+	createRule(aboveRuleId string, rule *types.DistributedFirewallRule) error
+	// deleteRule deletes a single rule. It returns an error containing govcd.ErrorEntityNotFound when
+	// the rule does not exist.
+	deleteRule(id string) error
 }
 
-// distributedFirewallRuleIsInExpectedPosition reports whether 'ruleId' is present in the VDC
-// Group's Distributed Firewall Rule list and, when 'aboveRuleId' is set, that it appears before it.
-func distributedFirewallRuleIsInExpectedPosition(vdcGroup *govcd.VdcGroup, ruleId, aboveRuleId string) (bool, error) {
-	dfw, err := vdcGroup.GetDistributedFirewall()
+// vdcGroupDfwRuleApi implements dfwRuleApi for a VDC Group
+type vdcGroupDfwRuleApi struct {
+	vdcGroup *govcd.VdcGroup
+}
+
+func (api vdcGroupDfwRuleApi) listRules() ([]*types.DistributedFirewallRule, error) {
+	dfw, err := api.vdcGroup.GetDistributedFirewall()
 	if err != nil {
-		return false, err
+		return nil, err
+	}
+	if dfw.DistributedFirewallRuleContainer == nil {
+		return nil, nil
+	}
+	return dfw.DistributedFirewallRuleContainer.Values, nil
+}
+
+func (api vdcGroupDfwRuleApi) createRule(aboveRuleId string, rule *types.DistributedFirewallRule) (err error) {
+	// After writing the rule list, CreateDistributedFirewallRule reads it back and picks the new rule
+	// by its position. When a concurrent writer shortened the list in the meantime, that panics on an
+	// index out of range. The returned rule is not used, as it may belong to that other writer, and
+	// the caller finds the new rule itself, so the panic is turned into a successful write.
+	defer func() {
+		if r := recover(); r != nil {
+			log.Printf("[DEBUG] [Distributed Firewall Rule create] recovered from panic in CreateDistributedFirewallRule, "+
+				"the rule list was likely changed concurrently: %v", r)
+			err = nil
+		}
+	}()
+	_, _, err = api.vdcGroup.CreateDistributedFirewallRule(aboveRuleId, rule)
+	return err
+}
+
+func (api vdcGroupDfwRuleApi) deleteRule(id string) error {
+	rule, err := api.vdcGroup.GetDistributedFirewallRuleById(id)
+	if err != nil {
+		return err
+	}
+	return rule.Delete()
+}
+
+// createDistributedFirewallRuleWithVerification creates a Distributed Firewall Rule and confirms
+// that it landed in the requested position. It returns the ID of the new rule.
+//
+// CreateDistributedFirewallRule reads the *entire* rule list of the VDC Group, inserts the new rule
+// and writes the whole list back. There is no compare-and-swap on that endpoint, and the
+// 'lockParentVdcGroup' mutex only serializes writers within this provider process. A writer in
+// another process (for example another team's pipeline using the same VDC Group) can overwrite the
+// list at the same time, which drops the new rule or leaves it below 'above_rule_id'.
+//
+// VCD assigns rule IDs, and the rule returned by CreateDistributedFirewallRule is picked by position
+// from a list that a concurrent writer may already have changed, so it can be someone else's rule.
+// The new rule is therefore identified as the only rule with the requested name that was not in the
+// list before the write. A rule that cannot be identified that way is never deleted.
+//
+// When the rule is missing, or is not above 'above_rule_id', it is removed and the write is retried.
+// When it exists but cannot be removed, its ID is returned together with an error, so that Terraform
+// keeps tracking it.
+func createDistributedFirewallRuleWithVerification(ctx context.Context, api dfwRuleApi, aboveRuleId string, rule *types.DistributedFirewallRule, retryDelay time.Duration) (string, error) {
+	var lastProblem string
+	for attempt := 1; attempt <= dfwRuleCreateAttempts; attempt++ {
+		if attempt > 1 {
+			if err := sleepWithContext(ctx, time.Duration(attempt-1)*retryDelay); err != nil {
+				return "", fmt.Errorf("stopped retrying after %d attempts (%s): %s", attempt-1, lastProblem, err)
+			}
+		}
+
+		rulesBefore, err := api.listRules()
+		if err != nil {
+			return "", fmt.Errorf("error retrieving Distributed Firewall Rules: %s", err)
+		}
+		idsBefore := make(map[string]bool, len(rulesBefore))
+		for _, existingRule := range rulesBefore {
+			idsBefore[existingRule.ID] = true
+		}
+
+		err = api.createRule(aboveRuleId, rule)
+		if err != nil {
+			return "", err
+		}
+
+		rulesAfter, err := listDfwRulesWithRetry(ctx, api, retryDelay)
+		if err != nil {
+			return "", fmt.Errorf("rule '%s' was written but could not be verified, check the VDC Group "+
+				"for a rule with this name before retrying: %s", rule.Name, err)
+		}
+
+		var newRuleIds []string
+		for _, existingRule := range rulesAfter {
+			if !idsBefore[existingRule.ID] && existingRule.Name == rule.Name {
+				newRuleIds = append(newRuleIds, existingRule.ID)
+			}
+		}
+
+		switch {
+		case len(newRuleIds) > 1:
+			return "", fmt.Errorf("found %d new rules named '%s' (%s) after create, another writer is likely "+
+				"creating rules with the same name. None of them were removed", len(newRuleIds), rule.Name,
+				strings.Join(newRuleIds, ", "))
+		case len(newRuleIds) == 0:
+			lastProblem = fmt.Sprintf("rule '%s' was not found after create", rule.Name)
+		case dfwRuleIsAbove(rulesAfter, newRuleIds[0], aboveRuleId):
+			return newRuleIds[0], nil
+		default:
+			newRuleId := newRuleIds[0]
+			lastProblem = fmt.Sprintf("rule '%s' (%s) was not above rule '%s' after create", rule.Name, newRuleId, aboveRuleId)
+			err = api.deleteRule(newRuleId)
+			if err != nil && !govcd.ContainsNotFound(err) {
+				return newRuleId, fmt.Errorf("%s and could not be removed: %s", lastProblem, err)
+			}
+		}
+
+		log.Printf("[DEBUG] [Distributed Firewall Rule create] attempt %d/%d: %s. A concurrent writer likely "+
+			"overwrote the rule list. Retrying.", attempt, dfwRuleCreateAttempts, lastProblem)
 	}
 
+	return "", fmt.Errorf("gave up after %d attempts: %s", dfwRuleCreateAttempts, lastProblem)
+}
+
+// listDfwRulesWithRetry reads the rule list, retrying when the read fails
+func listDfwRulesWithRetry(ctx context.Context, api dfwRuleApi, retryDelay time.Duration) ([]*types.DistributedFirewallRule, error) {
+	var err error
+	for attempt := 1; attempt <= dfwRuleVerifyReadAttempts; attempt++ {
+		if attempt > 1 {
+			if sleepErr := sleepWithContext(ctx, retryDelay); sleepErr != nil {
+				return nil, fmt.Errorf("%s (%s)", err, sleepErr)
+			}
+		}
+		var rules []*types.DistributedFirewallRule
+		rules, err = api.listRules()
+		if err == nil {
+			return rules, nil
+		}
+	}
+	return nil, err
+}
+
+// dfwRuleIsAbove reports whether 'ruleId' is in 'rules' and, when 'aboveRuleId' is set, whether it
+// comes before 'aboveRuleId'
+func dfwRuleIsAbove(rules []*types.DistributedFirewallRule, ruleId, aboveRuleId string) bool {
 	ruleIndex := -1
 	aboveRuleIndex := -1
-	for index, rule := range dfw.DistributedFirewallRuleContainer.Values {
+	for index, rule := range rules {
 		if rule.ID == ruleId {
 			ruleIndex = index
 		}
@@ -238,13 +344,24 @@ func distributedFirewallRuleIsInExpectedPosition(vdcGroup *govcd.VdcGroup, ruleI
 	}
 
 	if ruleIndex == -1 {
-		return false, nil
+		return false
 	}
-	if aboveRuleId != "" && (aboveRuleIndex == -1 || ruleIndex >= aboveRuleIndex) {
-		return false, nil
+	if aboveRuleId == "" {
+		return true
 	}
+	return aboveRuleIndex != -1 && ruleIndex < aboveRuleIndex
+}
 
-	return true, nil
+// sleepWithContext waits for the given duration, or returns an error when the context is done first
+func sleepWithContext(ctx context.Context, duration time.Duration) error {
+	timer := time.NewTimer(duration)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
 }
 
 func resourceVcdNsxtDistributedFirewallRuleUpdate(ctx context.Context, d *schema.ResourceData, meta interface{}) diag.Diagnostics {

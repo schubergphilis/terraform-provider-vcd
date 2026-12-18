@@ -16,6 +16,13 @@ API provides no direct endpoint to create a single rule. To overcome this,
 `vcd_nsxt_distributed_firewall_rule` calls an "update all rules" API endpoint for each single rule,
 and this call is serialized to avoid data conflicts.
 
+~> This serialization only applies within a single Terraform run. When several Terraform runs or
+other tools create rules in the same VDC Group at the same time, one "update all rules" call can
+overwrite the other. After creating a rule, the provider checks that the rule exists and is above
+`above_rule_id`, and otherwise removes it and creates it again, up to 5 times. This reduces the
+problem but cannot fully prevent it: a create can still overwrite a rule that another writer added
+at the same time. Let one pipeline at a time manage the rules of a VDC Group to avoid this.
+
 !> There is a different resource
 [`vcd_nsxt_distributed_firewall`](/providers/schubergphilis/vcd/latest/docs/resources/nsxt_distributed_firewall)
 that can manage all firewall rules in one resource. One should use **only one of**
