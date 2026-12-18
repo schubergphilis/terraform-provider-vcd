@@ -965,24 +965,31 @@ const dhcpRefreshQuickCheckSeconds = 15
 // previousDhcpNicIps returns, keyed by NIC index, the "ip" value already present in the resource's
 // prior "network" state for each of the given DHCP NIC indexes. The "network" list is always
 // written by readNetworks in NIC index order, so a NIC's position in that prior state matches its
-// index here.
-func previousDhcpNicIps(d *schema.ResourceData, dhcpNicIndexes []int) map[int]string {
+// index here, as it does in currentNics.
+// A previous IP is only returned when the NIC still has the same MAC address, network and IP
+// allocation mode as in the prior state, so that an IP is never reused for a NIC that was changed
+// outside of Terraform.
+func previousDhcpNicIps(previousNics []interface{}, currentNics []map[string]interface{}, dhcpNicIndexes []int) map[int]string {
 	knownIps := make(map[int]string)
-	previousNetworks, ok := d.GetOk("network")
-	if !ok {
-		return knownIps
-	}
-	previousNetworksList, ok := previousNetworks.([]interface{})
-	if !ok {
-		return knownIps
-	}
-
 	for _, nicIndex := range dhcpNicIndexes {
-		if nicIndex < 0 || nicIndex >= len(previousNetworksList) {
+		if nicIndex < 0 || nicIndex >= len(previousNics) || nicIndex >= len(currentNics) {
 			continue
 		}
-		previousNic, ok := previousNetworksList[nicIndex].(map[string]interface{})
+		previousNic, ok := previousNics[nicIndex].(map[string]interface{})
 		if !ok {
+			continue
+		}
+		currentNic := currentNics[nicIndex]
+		sameNic := true
+		for _, field := range []string{"mac", "name", "ip_allocation_mode"} {
+			previousValue, _ := previousNic[field].(string)
+			currentValue, _ := currentNic[field].(string)
+			if previousValue != currentValue {
+				sameNic = false
+				break
+			}
+		}
+		if !sameNic {
 			continue
 		}
 		if ip, ok := previousNic["ip"].(string); ok && ip != "" {
@@ -1228,8 +1235,11 @@ func handleExposeHardwareVirtualization(d *schema.ResourceData, newVm *govcd.VM)
 	return nil
 }
 
-// readNetworks returns network configuration for saving into statefile
-func readNetworks(d *schema.ResourceData, vm govcd.VM, vapp govcd.VApp, vdc *govcd.Vdc) ([]map[string]interface{}, error) {
+// readNetworks returns the "network" list of a VM. When reuseKnownDhcpIps is set, DHCP NICs that already
+// have an IP in the prior state only get a short wait for guest tools to report it, and keep that IP when
+// nothing is reported. It must only be set for a plain refresh: after a Create or Update the full
+// "network_dhcp_wait_seconds" wait is needed to pick up a new address.
+func readNetworks(d *schema.ResourceData, vm govcd.VM, vapp govcd.VApp, vdc *govcd.Vdc, reuseKnownDhcpIps bool) ([]map[string]interface{}, error) {
 	// Determine type for all networks in vApp
 	vAppNetworkConfig, err := vapp.GetNetworkConfig()
 	if err != nil {
@@ -1310,10 +1320,14 @@ func readNetworks(d *schema.ResourceData, vm govcd.VM, vapp govcd.VApp, vdc *gov
 			// truth, and some guest OSes are slow - or never - to (re)populate it on a VM
 			// that is otherwise up and fine. Without this, every plain refresh/plan would
 			// re-run the full network_dhcp_wait_seconds wait for VMs that already have a
-			// known-good IP. If we have one for every DHCP NIC already, only do a short
-			// confirmation check instead of the full wait, and fall back to the
-			// previously known IP if guest tools still doesn't report anything.
-			knownIps := previousDhcpNicIps(d, dhcpNicIndexes)
+			// known-good IP. On a plain refresh, if we have one for every DHCP NIC already,
+			// only do a short confirmation check instead of the full wait, and fall back to
+			// the previously known IP if guest tools still doesn't report anything.
+			knownIps := make(map[int]string)
+			if reuseKnownDhcpIps {
+				previousNics, _ := d.Get("network").([]interface{})
+				knownIps = previousDhcpNicIps(previousNics, nets, dhcpNicIndexes)
+			}
 			log.Printf("[DEBUG] [VM read] [DHCP IP Lookup] '%s' previously known IPs for NICs %v: %v",
 				vm.VM.Name, dhcpNicIndexes, knownIps)
 			waitSeconds := maxDhcpWaitSecondsInt
