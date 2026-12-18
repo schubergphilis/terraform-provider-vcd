@@ -521,5 +521,5 @@ minutes, and then connect again.
 
 [service-account]: /providers/schubergphilis/vcd/latest/docs/resources/service_account
 [service-account-script]: https://github.com/schubergphilis/terraform-provider-vcd/blob/release/v3.x/scripts/create_service_account.sh
-[api-token]: /providers/schubergphilis/vcd/latest/docs/resource/api_token
+[api-token]: /providers/schubergphilis/vcd/latest/docs/resources/api_token
 

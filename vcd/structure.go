@@ -424,9 +424,11 @@ func firstNonEmpty(args ...string) string {
 func readAfterWrite(ctx context.Context, d *schema.ResourceData, meta interface{}, read schema.ReadContextFunc, what string) diag.Diagnostics {
 	id := d.Id()
 	diags := read(ctx, d, meta)
-	if !diags.HasError() && d.Id() == "" {
+	if d.Id() == "" {
 		d.SetId(id)
-		return append(diags, diag.Errorf("%s with ID %s could not be found after it was saved", what, id)...)
+		if !diags.HasError() {
+			diags = append(diags, diag.Errorf("%s with ID %s could not be found after it was saved", what, id)...)
+		}
 	}
 	return diags
 }
