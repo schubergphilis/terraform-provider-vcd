@@ -2,11 +2,14 @@ package vcd
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"math/rand/v2"
-	"strings"
+	"regexp"
 	"time"
+
+	"github.com/vmware/go-vcloud-director/v2/types/v56"
 )
 
 // busyEntityRetryAttempts bounds how many times retryOnBusyEntity runs an operation that VCD keeps
@@ -20,10 +23,30 @@ const busyEntityRetryBaseDelay = 1 * time.Second
 // busyEntityRetryMaxDelay caps the delay between attempts
 const busyEntityRetryMaxDelay = 10 * time.Second
 
-// isBusyEntityError reports whether VCD rejected a request with BUSY_ENTITY, because a task of
-// another request still holds a lock on an entity that the request needs
+// busyEntityErrorCode is the minor error code of a request that VCD rejected because a task of another
+// request still holds a lock on an entity that the request needs
+const busyEntityErrorCode = "BUSY_ENTITY"
+
+// reBusyEntityError matches busyEntityErrorCode where go-vcloud-director puts the minor error code
+// of a rejected request: at the start of a types.OpenApiError, which prints as "<code> - <message>",
+// either on its own or after the ": " of each message that wraps it as text.
+var reBusyEntityError = regexp.MustCompile(`(^|: )` + busyEntityErrorCode + ` - `)
+
+// isBusyEntityError reports whether VCD rejected a request with BUSY_ENTITY.
+//
+// Only the error code counts, not BUSY_ENTITY anywhere else in the message, such as a name that
+// VCD quotes in a different error. go-vcloud-director wraps the types.OpenApiError of a rejected
+// request with %s, so errors.AsType only finds it once that becomes %w. Until then the code is matched
+// in the error text. A failed task is reported in another format, so it does not match and is not
+// retried.
 func isBusyEntityError(err error) bool {
-	return err != nil && strings.Contains(err.Error(), "BUSY_ENTITY")
+	if err == nil {
+		return false
+	}
+	if openApiError, ok := errors.AsType[*types.OpenApiError](err); ok {
+		return openApiError.MinorErrorCode == busyEntityErrorCode
+	}
+	return reBusyEntityError.MatchString(err.Error())
 }
 
 // busyEntityRetryDelay returns the delay before the given retry, where 1 is the first retry. The
