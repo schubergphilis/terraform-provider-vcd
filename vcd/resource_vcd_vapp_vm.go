@@ -2556,6 +2556,10 @@ func genericVcdVmRead(d *schema.ResourceData, meta interface{}, origin string) d
 		}
 	}
 
+	if origin != "datasource" {
+		setVmDefaultsMissingFromState(d)
+	}
+
 	entitySecurityTags, err := vm.GetVMSecurityTags()
 	if err != nil {
 		return diag.Errorf("[VM read] unable to read VM security tags: %s", err)
@@ -2581,6 +2585,20 @@ func genericVcdVmRead(d *schema.ResourceData, meta interface{}, origin string) d
 	}
 
 	return nil
+}
+
+// setVmDefaultsMissingFromState stores the value of VM fields that are not read from VCD, so that a
+// field that is missing from the state gets its default value.
+//
+// 'power_cycle_on_placement_policy_change' was added with a default of false, but the state of a VM
+// created by an earlier provider version has no value for it. The SDK considers a change from no
+// value to false no change at all. So when the plan of such a VM has a value that is unknown until
+// apply, the plan sets the field to false, but the final plan during apply drops that change when the
+// unknown value turns out to be unchanged, and Terraform fails with "Provider produced inconsistent
+// final plan ... was cty.False, but now null". With the value stored on every read, the refresh
+// before a plan fills it in, and plans no longer contain that change.
+func setVmDefaultsMissingFromState(d *schema.ResourceData) {
+	dSet(d, "power_cycle_on_placement_policy_change", d.Get("power_cycle_on_placement_policy_change").(bool))
 }
 
 func resourceVcdVAppVmDelete(_ context.Context, d *schema.ResourceData, meta interface{}) diag.Diagnostics {
