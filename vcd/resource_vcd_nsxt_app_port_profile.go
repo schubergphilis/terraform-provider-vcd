@@ -123,7 +123,12 @@ func resourceVcdNsxtAppPortProfileCreate(ctx context.Context, d *schema.Resource
 		return diag.Errorf("error getting NSX-T Application Port Profile configuration: %s", err)
 	}
 
-	createdAppPortProfile, err := org.CreateNsxtAppPortProfile(appPortProfile)
+	var createdAppPortProfile *govcd.NsxtAppPortProfile
+	err = retryOnBusyEntity(ctx, fmt.Sprintf("NSX-T Application Port Profile '%s' create", appPortProfile.Name), func() error {
+		var createErr error
+		createdAppPortProfile, createErr = org.CreateNsxtAppPortProfile(appPortProfile)
+		return createErr
+	})
 	if err != nil {
 		return diag.Errorf("error creating NSX-T Application Port Profile '%s': %s", appPortProfile.Name, err)
 	}
@@ -159,7 +164,10 @@ func resourceVcdNsxtAppPortProfileUpdate(ctx context.Context, d *schema.Resource
 	// Inject existing ID for update
 	updateappPortProfile.ID = d.Id()
 
-	_, err = appPortProfile.Update(updateappPortProfile)
+	err = retryOnBusyEntity(ctx, fmt.Sprintf("NSX-T Application Port Profile '%s' update", updateappPortProfile.Name), func() error {
+		_, updateErr := appPortProfile.Update(updateappPortProfile)
+		return updateErr
+	})
 	if err != nil {
 		return diag.Errorf("error updating NSX-T Application Port Profile '%s': %s", updateappPortProfile.Name, err)
 	}
@@ -192,7 +200,7 @@ func resourceVcdNsxtAppPortProfileRead(_ context.Context, d *schema.ResourceData
 	return nil
 }
 
-func resourceVcdNsxtAppPortProfileDelete(_ context.Context, d *schema.ResourceData, meta interface{}) diag.Diagnostics {
+func resourceVcdNsxtAppPortProfileDelete(ctx context.Context, d *schema.ResourceData, meta interface{}) diag.Diagnostics {
 	vcdClient := meta.(*VCDClient)
 
 	org, err := vcdClient.GetOrgFromResource(d)
@@ -205,7 +213,7 @@ func resourceVcdNsxtAppPortProfileDelete(_ context.Context, d *schema.ResourceDa
 		return diag.Errorf("error getting NSX-T Application Port Profile: %s", err)
 	}
 
-	err = appPortProfile.Delete()
+	err = retryOnBusyEntity(ctx, fmt.Sprintf("NSX-T Application Port Profile '%s' delete", appPortProfile.NsxtAppPortProfile.Name), appPortProfile.Delete)
 	if err != nil {
 		return diag.Errorf("error deleting NSX-T Application Port Profile: %s", err)
 	}
